@@ -1,0 +1,122 @@
+name: KeyPls
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    env:
+      TARGET: ${{ matrix.target }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --target "$TARGET"
+          rustup default stable
+      - name: Check and test
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets --target "$TARGET" -- -D warnings
+          cargo test --locked --release --target "$TARGET"
+      - name: Build
+        run: cargo build --locked --release --target "$TARGET"
+      - name: Linux desktop integration
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth xclip xdotool libgl1-mesa-dri libxkbcommon-x11-0 dbus-x11 gnome-keyring libsecret-tools
+          timeout 120 xvfb-run -a dbus-run-session -- bash tests/linux-gui.sh "$PWD/target/$TARGET/release/keypls"
+      - name: Package
+        run: |
+          mkdir dist
+          case "$TARGET" in
+            *windows*) cp "target/$TARGET/release/keypls.exe" dist/ ;;
+            *linux*) tar -czf "dist/keypls-$TARGET.tar.gz" -C "target/$TARGET/release" keypls -C "$PWD" README.md ;;
+            *apple*) bash packaging/macos.sh "$TARGET" ;;
+          esac
+      - name: Verify macOS package
+        id: package_check
+        if: runner.os == 'macOS'
+        run: |
+          app="$RUNNER_TEMP/verify/KeyPls.app"
+          mkdir -p "$RUNNER_TEMP/verify"
+          ditto -x -k "dist/keypls-$TARGET.zip" "$RUNNER_TEMP/verify"
+          codesign --verify --strict "$app"
+          bin="$app/Contents/MacOS/keypls"
+          test -x "$bin"
+          [[ "$(lipo -archs "$bin")" = "$(uname -m)" ]]
+          echo "KEYPLS_RELEASE_BIN=$bin" >> "$GITHUB_ENV"
+      - name: macOS Keychain and packaged MCP
+        if: runner.os == 'macOS'
+        id: keychain
+        timeout-minutes: 6
+        env:
+          KEYPLS_RUNNER: ${{ runner.environment }}
+        run: bash tests/macos-keychain.sh
+      - name: Check macOS graphical session
+        if: "!cancelled() && steps.package_check.outcome == 'success'"
+        id: session
+        run: |
+          if launchctl print "gui/$(id -u)" >/dev/null 2>&1; then
+            echo 'available=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'available=false' >> "$GITHUB_OUTPUT"
+            echo '::warning::No macOS graphical session. GUI checks and screenshots skipped.'
+          fi
+      - name: macOS windows, screenshots and MCP cancellation
+        if: "!cancelled() && steps.session.outputs.available == 'true'"
+        id: desktop
+        timeout-minutes: 8
+        run: |
+          export KEYPLS_CAPTURE_BIN="$RUNNER_TEMP/keypls"
+          export KEYPLS_SNAPSHOTS="$RUNNER_TEMP/keypls-shots"
+          cargo build --release --locked --target "$TARGET" --features eframe/__screenshot
+          install -m 755 "target/$TARGET/release/keypls" "$KEYPLS_CAPTURE_BIN"
+          codesign --force --sign - "$KEYPLS_CAPTURE_BIN"
+          cargo test --release --locked --target "$TARGET" --test desktop -- --ignored
+          test -s "$KEYPLS_SNAPSHOTS/request.png"
+          test -s "$KEYPLS_SNAPSHOTS/setup.png"
+      - name: Upload macOS screenshots
+        if: always() && steps.session.outputs.available == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: keypls-screenshots-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/keypls-shots/setup.png
+            ${{ runner.temp }}/keypls-shots/request.png
+          if-no-files-found: warn
+      - name: macOS check summary
+        if: always() && runner.os == 'macOS'
+        env:
+          KEYCHAIN_STATUS: ${{ steps.keychain.outcome }}
+          DESKTOP_STATUS: ${{ steps.desktop.outcome }}
+        run: |
+          {
+            echo "### KeyPls · $TARGET"
+            echo "| Test | Result |"
+            echo "|---|---|"
+            echo "| Temporary Keychain and packaged MCP | $KEYCHAIN_STATUS |"
+            echo "| GUI, PNG captures, cancellation and EOF | $DESKTOP_STATUS |"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload application
+        uses: actions/upload-artifact@v7
+        with:
+          name: keypls-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
